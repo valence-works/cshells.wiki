@@ -1,8 +1,29 @@
-# CShells Architecture
+# Architecture
 
-CShells is a lightweight, modular, extensible architecture for building multi-shell (single-tenant or multi-tenant) applications in ASP.NET Core. A *shell* represents an isolated service container (`IServiceProvider`) configured using one or more *features*. Each feature contains a startup class that adds services to the shell during composition.
+This page describes the internal design of CShells: how shells are hosted, how features are discovered, how DI containers are built per shell, and how HTTP requests are routed.
 
-CShells supports configuration-driven shell definitions via **appsettings.json**, and its extensible design allows shells and features to be sourced from configuration, a database, a remote service, or fully custom providers.
+---
+
+## Overview
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  Application (ASP.NET Core / Generic Host)                      │
+│                                                                 │
+│  AddShells() ──► IShellSettingsProvider(s)                      │
+│                        │                                        │
+│                        ▼                                        │
+│                  ShellSettingsCache                             │
+│                        │                                        │
+│                        ▼                                        │
+│                    IShellHost                                   │
+│                  (DefaultShellHost)                             │
+│            ┌──────────┴──────────┐                             │
+│            ▼                     ▼                             │
+│       ShellContext           ShellContext                       │
+│   (Shell A: IServiceProvider) (Shell B: IServiceProvider)      │
+└─────────────────────────────────────────────────────────────────┘
+```
 
 ---
 
@@ -10,378 +31,202 @@ CShells supports configuration-driven shell definitions via **appsettings.json**
 
 ### Shell
 
-A **Shell** is an isolated DI container built from:
+A **Shell** is an isolated execution context. It owns:
 
-* A **ShellId**
-* A list of **enabled features**
-* A dictionary of **shell properties**
-* A **ShellContext** (the resulting runtime container)
+- A `ShellId` (unique string identifier)
+- A list of enabled feature names
+- A `ShellSettings` object with configuration data
+- A `ShellContext` containing the shell's built `IServiceProvider`
 
-Each shell owns its own `IServiceProvider` and receives only the services and features explicitly registered for it.
+Shells do **not** share service instances. Each shell's container starts from a copy of the root application services and then applies its own feature registrations on top.
 
 ### Feature
 
-A **Feature** represents a module of functionality. It typically contains:
+A **Feature** is a class that implements `IShellFeature` (or a sub-interface). It is the unit of modular functionality. Features:
 
-* A unique feature name
-* Zero or more dependencies on other features
-* One or more startup classes implementing `IShellStartup`
-* Optional metadata (category, description, display name)
-
-Features are discovered through attribute scanning or via custom providers.
-
-### Feature Startup
-
-A startup class configures services for a feature:
-
-```csharp
-public interface IShellStartup
-{
-    void ConfigureServices(IServiceCollection services, ShellSettings settings);
-}
-```
-
-Startup classes are marked with:
-
-```csharp
-[ShellFeature("FeatureName", DependsOn = new[] { "Core" })]
-```
+- Register services via `ConfigureServices(IServiceCollection services)`
+- Are discovered automatically by scanning assemblies
+- Can declare dependencies on other features
+- Can optionally register HTTP endpoints (`IWebShellFeature`), middleware (`IMiddlewareShellFeature`), or post-configuration hooks (`IPostConfigureShellServices`)
 
 ### Shell Host
 
-`IShellHost` composes shells by:
+`IShellHost` (implemented by `DefaultShellHost`) manages the lifecycle of all shells:
 
-1. Discovering features
-2. Resolving dependencies
-3. Building DI containers per shell
-4. Caching `ShellContext` for runtime usage
+1. Reads `ShellSettings` from the `ShellSettingsCache`.
+2. Discovers features by scanning assemblies for `IShellFeature` implementations.
+3. Resolves feature dependencies (topological sort).
+4. Builds an `IServiceProvider` per shell.
+5. Caches the resulting `ShellContext` instances.
 
-Custom host implementations can override any of these responsibilities.
+### Shell Settings Cache
+
+`ShellSettingsCache` is the central store for all shell configurations. It is populated at startup by the registered `IShellSettingsProvider` implementations. `IShellManager` writes to it at runtime to add, remove, or update shells.
 
 ---
 
-## Class Overview
+## Class Reference
 
 ### `ShellId`
-
-Represents the identity of a shell.
 
 ```csharp
 public readonly record struct ShellId(string Value);
 ```
 
+Unique identifier for a shell. Equality is case-sensitive.
+
 ### `ShellSettings`
 
-Represents the configuration of a shell.
-
 ```csharp
-public sealed class ShellSettings
+public class ShellSettings
 {
-    public ShellId Id { get; }
-    public IReadOnlyCollection<string> Features { get; }
-    public IReadOnlyDictionary<string, string?> Properties { get; }
+    public ShellId Id { get; init; }
+    public IReadOnlyList<string> EnabledFeatures { get; set; }
+    public IDictionary<string, object> ConfigurationData { get; set; }
+    public IDictionary<string, Action<IShellFeature>> FeatureConfigurators { get; }
 }
 ```
 
+`ConfigurationData` holds configuration key/value pairs for the shell (e.g., `"WebRouting:Path"` → `""`) which are used to build the shell's `IConfiguration`. `FeatureConfigurators` stores code-first delegates applied to feature instances at build time.
+
 ### `ShellContext`
 
-Represents a built shell and its service provider.
-
 ```csharp
-public sealed class ShellContext
+public class ShellContext
 {
     public ShellSettings Settings { get; }
     public IServiceProvider Services { get; }
 }
 ```
 
+The runtime representation of a shell. Access it via `IShellHost`.
+
 ### `ShellFeatureAttribute`
 
-Defines a feature.
-
 ```csharp
-[ShellFeature("Weather", DependsOn = new[] { "Core" })]
-public class WeatherFeatureStartup : IShellStartup { ... }
+[AttributeUsage(AttributeTargets.Class, Inherited = false)]
+public sealed class ShellFeatureAttribute(string? name = null) : Attribute
+{
+    public string? Name { get; }
+    public string? DisplayName { get; set; }
+    public string? Description { get; set; }
+    public object[] DependsOn { get; set; }   // string or Type elements
+    public object[] Metadata { get; set; }
+}
 ```
 
-### Feature Descriptor
+Optional attribute on feature classes. Without it, the feature name is derived from the class name (e.g., `WeatherFeature` → `"WeatherFeature"`).
 
-Internally used to track:
+### `ShellFeatureContext`
 
-* Name
-* Dependencies
-* Startup classes
-* Metadata
+Injectable in feature constructors. Provides the shell settings and all discovered feature descriptors, plus a shared property bag:
 
-### Feature Discovery
-
-Scans assemblies for:
-
-* Types implementing `IShellStartup`
-* Each associated `ShellFeatureAttribute`
-
-### Feature Dependency Resolution
-
-* Computes the full feature set for a shell
-* Automatically includes dependencies
-* Ensures deterministic ordering (topological sort)
-* Detects cycles and invalid dependencies
-
----
-
-## Configuration Via `appsettings.json`
-
-Shells can be configured statically:
-
-```json
+```csharp
+public class ShellFeatureContext
 {
-  "CShells": {
-    "Shells": [
-      {
-        "Id": "Default",
-        "Features": [ "Core", "Weather" ],
-        "Properties": {
-          "ConnectionString": "Server=.;Database=DefaultDb;"
-        }
-      },
-      {
-        "Id": "Admin",
-        "Features": [ "Core", "Admin" ],
-        "Properties": {
-          "Theme": "Dark"
-        }
-      }
-    ]
-  },
-
-  "Weather": {
-    "ApiBaseUrl": "https://api.weather.example",
-    "ApiKey": "xyz"
-  },
-
-  "Admin": {
-    "AllowedRoles": [ "Admin", "SuperUser" ]
-  }
+    public ShellSettings Settings { get; }
+    public IReadOnlyCollection<ShellFeatureDescriptor> AllFeatures { get; }
+    public IDictionary<object, object> Properties { get; }  // shared build-time state
 }
 ```
 
 ---
 
-## Extensibility
+## Feature Discovery
 
-### Custom Shell Providers
+At startup, `DefaultShellHost` scans the provided assemblies (all loaded assemblies by default) for:
 
-Implement:
+- Any non-abstract class implementing `IShellFeature` or a sub-interface
 
-```csharp
-public interface IShellSettingsProvider
-{
-    Task<IReadOnlyCollection<ShellSettings>> LoadShellSettingsAsync(CancellationToken ct = default);
-}
-```
+Each discovered type is wrapped in a `ShellFeatureDescriptor` that records:
 
-Then register:
+- The feature name (from `[ShellFeature]` or class name)
+- The display name, description
+- The list of dependencies (strings and types)
+- The implementing type
 
-```csharp
-builder.Services.AddSingleton<IShellSettingsProvider, DatabaseShellProvider>();
-```
+---
 
-### Custom Feature Providers
+## Feature Dependency Resolution
 
-Instead of attribute-based discovery, a feature source can implement:
+For each shell, CShells:
 
-```csharp
-public interface IFeatureDescriptorProvider
-{
-    IEnumerable<FeatureDescriptor> GetFeatureDescriptors();
-}
-```
+1. Takes the shell's list of `EnabledFeatures` names.
+2. Looks up the corresponding `ShellFeatureDescriptor` for each.
+3. Resolves transitive dependencies.
+4. Topologically sorts the full feature set.
+5. Instantiates features in that order using `ActivatorUtilities.CreateInstance`.
 
-This allows:
+Features are instantiated with the **root** `IServiceProvider` (not the shell's), so constructors may only inject root-level services plus `ShellSettings` / `ShellFeatureContext`.
 
-* Database-defined features
-* External plugin packages
-* Runtime-defined features
-* Multi-assembly app modularization
+---
 
-### Replaceable Shell Host
+## DI Container Construction Per Shell
 
-You can override the default host:
+Each shell's `IServiceProvider` is built by:
 
-```csharp
-builder.Services.AddSingleton<IShellHost, CustomShellHost>();
-```
+1. Copying all registrations from the root `IServiceCollection`.
+2. Adding `ShellSettings` and `ShellFeatureContext` as singleton registrations.
+3. Building a shell-specific `IConfiguration` from `ShellSettings.ConfigurationData`.
+4. Calling `ConfigureServices(services)` on each feature in topological order.
+5. Calling `PostConfigureServices(services)` on features implementing `IPostConfigureShellServices`.
+6. Building the `IServiceProvider`.
 
-Your implementation can:
-
-* Add caching
-* Support live reloads
-* Pull features from an API
-* Hot-create shells on tenant creation
-* Destroy shells dynamically
+Services registered in the root application (e.g., `ILogger<T>`, `IHttpClientFactory`) are available in every shell's container. Shell-specific services (e.g., `IPaymentProcessor`) are only available in the shells that have the corresponding feature enabled.
 
 ---
 
 ## ASP.NET Core Integration
 
-### Middleware Overview
+### Shell Middleware
 
-The CShells middleware:
+`MapShells()` inserts `ShellMiddleware` into the pipeline. For each request, the middleware:
 
-* Resolves the shell ID using `IShellResolver`
-* Obtains the `ShellContext` via `IShellHost`
-* Creates a scoped `IServiceProvider` for the request
-* Applies it to `HttpContext.RequestServices`
+1. Runs the registered `IShellResolver` strategies in priority order.
+2. Finds the matching `ShellContext`.
+3. Creates a scoped `IServiceProvider` from the shell's container.
+4. Sets `HttpContext.RequestServices` to the shell-scoped provider.
+5. Passes control to the next middleware (endpoint routing).
 
 ### Shell Resolver
 
-Example: resolve shell from path prefix (`/admin` → Admin).
+`IShellResolver` orchestrates multiple `IShellResolverStrategy` implementations, running them in ascending `order` value. The first strategy to return a non-null shell name wins. The built-in strategies:
 
-```csharp
-public sealed class PathShellResolver : IShellResolver
-{
-    public ShellId ResolveShellId(HttpContext httpContext)
-    {
-        var path = httpContext.Request.Path.Value ?? string.Empty;
-        return path.StartsWith("/admin") ? new ShellId("Admin") : new ShellId("Default");
-    }
-}
-```
+| Strategy | Order | Matches |
+|---|---|---|
+| `WebRoutingShellResolver` | 0 | Path prefix, hostname, request header, user claim |
+| `DefaultShellResolverStrategy` | 1000 | Always returns `"Default"` (fallback) |
+
+### Dynamic Endpoint Registration
+
+`DynamicShellEndpointDataSource` maintains the list of endpoints across all shells. When shells are added, updated, or removed at runtime, the data source is updated and the ASP.NET Core routing table is refreshed without an application restart.
 
 ---
 
-## Example `Program.cs`
+## Notification System
 
-```csharp
-using CShells;
-using CShells.AspNetCore;
-using Sample;
+CShells publishes `INotification` records during shell lifecycle events:
 
-var builder = WebApplication.CreateBuilder(args);
+| Notification | Trigger |
+|---|---|
+| `ShellActivated` | Shell DI container built |
+| `ShellDeactivating` | Shell about to be shut down |
+| `ShellAdded` | Shell added via `IShellManager` |
+| `ShellRemoved` | Shell removed via `IShellManager` |
+| `ShellUpdated` | Shell updated via `IShellManager` |
+| `ShellsReloaded` | All shells reloaded |
 
-// 1. Register shell settings from config
-builder.Services.AddCShells(builder.Configuration);
-
-// 2. Add ASP.NET Core integration
-builder.Services.AddSingleton<IShellResolver, PathShellResolver>();
-
-var app = builder.Build();
-
-// 3. Enable shell middleware
-app.UseCShells();
-
-// 4. Default Shell endpoint
-app.MapGet("/", async (ICurrentTimeService clock, WeatherService weather) =>
-{
-    var summary = await weather.GetWeatherAsync();
-    return $"[Default Shell] {clock.Now}: {summary}";
-});
-
-// 5. Admin Shell endpoint
-app.MapGet("/admin", (ICurrentTimeService clock, IAdminDashboardService admin) =>
-{
-    return $"[Admin Shell] {clock.Now}: {admin.GetDashboardSummary()}";
-});
-
-app.Run();
-```
+Register `INotificationHandler<TNotification>` implementations to react to these events.
 
 ---
 
-## Example Features
+## Extensibility Points
 
-### Core
-
-```csharp
-[ShellFeature("Core")]
-public sealed class CoreFeatureStartup : IShellStartup
-{
-    public void ConfigureServices(IServiceCollection services, ShellSettings settings)
-    {
-        services.AddScoped<ICurrentTimeService, CurrentTimeService>();
-    }
-}
-```
-
-### Weather
-
-```csharp
-[ShellFeature("Weather", DependsOn = new[] { "Core" })]
-public sealed class WeatherFeatureStartup : IShellStartup
-{
-    private readonly IConfiguration _config;
-
-    public WeatherFeatureStartup(IConfiguration config) => _config = config;
-
-    public void ConfigureServices(IServiceCollection services, ShellSettings settings)
-    {
-        services.Configure<WeatherOptions>(_config.GetSection("Weather"));
-        services.AddHttpClient<IWeatherClient, WeatherClient>();
-        services.AddScoped<WeatherService>();
-    }
-}
-```
-
-### Admin
-
-```csharp
-[ShellFeature("Admin", DependsOn = new[] { "Core" })]
-public sealed class AdminFeatureStartup : IShellStartup
-{
-    public void ConfigureServices(IServiceCollection services, ShellSettings settings)
-    {
-        services.AddScoped<IAdminDashboardService, AdminDashboardService>();
-    }
-}
-```
-
----
-
-## Non-HTTP Workloads (Background Tasks)
-
-### Shell Context Scope
-
-```csharp
-public interface IShellContextScope : IAsyncDisposable
-{
-    ShellContext Shell { get; }
-    IServiceProvider Services { get; }
-}
-```
-
-### Example usage in background worker
-
-```csharp
-public sealed class MyWorker : BackgroundService
-{
-    private readonly IShellContextScopeFactory _scopeFactory;
-
-    public MyWorker(IShellContextScopeFactory scopeFactory)
-        => _scopeFactory = scopeFactory;
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        await using var scope = await _scopeFactory.EnterAsync(new ShellId("Default"), stoppingToken);
-
-        var service = scope.Services.GetRequiredService<MyShellService>();
-        await service.RunAsync(stoppingToken);
-    }
-}
-```
-
----
-
-## Summary
-
-CShells provides:
-
-* Strong DI isolation per shell
-* Modular features with dependencies
-* Configuration-driven shell definitions
-* Replaceable providers for shells, features, host, and resolvers
-* ASP.NET Core middleware integration
-* Support for both HTTP and non-HTTP workloads
-
-Its architecture is intentionally small but powerful, allowing applications to scale from simple modular monoliths to large multi-tenant systems.
-
----
+| Extension Point | Interface | Purpose |
+|---|---|---|
+| Shell settings source | `IShellSettingsProvider` | Load shell configs from any backend |
+| Shell resolution | `IShellResolverStrategy` | Custom per-request shell matching |
+| Service exclusions | `IShellServiceExclusionProvider` | Prevent root services from being copied into shells |
+| Lifecycle events | `INotificationHandler<T>` | React to shell lifecycle transitions |
+| Post-build config | `IPostConfigureShellServices` | Finalize DI registrations after all features run |
+| Dependency inference | `IInfersDependenciesFrom<T>` | Automatically inherit another feature's dependencies |
